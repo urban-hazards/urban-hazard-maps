@@ -1,0 +1,39 @@
+name: Open311 scrape → Cloudflare R2
+
+# Daily 311 scrape, replacing the Railway cron service (same schedule, same fetch.py).
+# Dual-runs with Railway (which still writes to Tigris) until the R2 copy is proven.
+# fetch.py skips days already in the bucket, so an empty bucket backfills across several runs.
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: open311-scrape
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    defaults:
+      run:
+        working-directory: services/open311-scraper
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Scrape to R2
+        env:
+          BUCKET: ${{ vars.R2_BUCKET }}
+          ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          REGION: auto
+          ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python fetch.py
