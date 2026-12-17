@@ -22,7 +22,7 @@ if (!neighborhood) {
 	return new Response("Neighborhood not found", { status: 404 })
 }
 
-const title = `${neighborhood.name}, Boston — Sharps Collection Requests (311 Data)`
+const title = `${neighborhood.name} Needle Reports Map — Boston 311 Sharps Data`
 const description = `${neighborhood.name} has ${formatNumber(neighborhood.count)} sharps collection requests (${neighborhood.pct}% of citywide total). Top location: ${neighborhood.top_street}. Average response time: ${neighborhood.avg_resp} hours.`
 ---
 
@@ -47,7 +47,7 @@ const description = `${neighborhood.name} has ${formatNumber(neighborhood.count)
 			<span class="breadcrumb-current">{neighborhood.name}</span>
 		</nav>
 
-		<h1 class="page-title">{neighborhood.name}</h1>
+		<h1 class="page-title">{neighborhood.name} Needle Reports (Boston 311 Sharps Data)</h1>
 		<p class="page-subtitle">
 			Sharps collection request data for the {neighborhood.name} neighborhood in Boston.
 			This area accounts for <strong>{neighborhood.pct}%</strong> of all citywide sharps

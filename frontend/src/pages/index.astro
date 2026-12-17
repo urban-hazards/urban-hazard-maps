@@ -46,8 +46,8 @@ const neighborhoods = addSlugs(stats.hoods)
 const encampmentNeighborhoods = addSlugs(encampmentStats.hoods)
 const wasteNeighborhoods = addSlugs(wasteStats.hoods)
 
-const title = `Boston Sharps, Encampment & Human Waste 311 Map — ${formatNumber(stats.total + encampmentStats.total)} Reports`
-const description = `Interactive heatmap and analysis of ${formatNumber(stats.total)} sharps and ${formatNumber(encampmentStats.total)} encampment reports from Boston's 311 system across ${stats.hoods.length} neighborhoods. Data from ${stats.years[0]}–${stats.years[stats.years.length - 1]}.`
+const title = `Boston Needle Map: 311 Sharps & Encampment Reports by Neighborhood`
+const description = `Boston needle map and 311 heatmap: ${formatNumber(stats.total)} sharps collection requests and ${formatNumber(encampmentStats.total)} encampment reports by neighborhood, ${stats.years[0]}–${stats.years[stats.years.length - 1]}.`
 ---
 
 <BaseLayout title={title} description={description} jsonLd={{
@@ -65,11 +65,10 @@ const description = `Interactive heatmap and analysis of ${formatNumber(stats.to
 	creator: { "@type": "Organization", name: "Urban Hazards" },
 }}>
 	<Header generated={stats.generated} />
-	<DataFreshness health={sourceHealth} frozen={{ encampments: "2026-05-27", waste: "2026-06-30" }} />
 
 	<main class="container" style="padding-top: 32px; padding-bottom: 48px;">
 		<h1 class="page-title">
-			Boston Urban Hazard Maps
+			Boston Needle Map: 311 Sharps &amp; Encampment Reports
 		</h1>
 		<p class="page-subtitle">
 			Interactive analysis of {formatNumber(stats.total)} sharps collection requests
@@ -78,6 +77,8 @@ const description = `Interactive heatmap and analysis of ${formatNumber(stats.to
 			Sourced from the <a href="https://data.boston.gov/dataset/311-service-requests" target="_blank" rel="noopener">City of Boston's open data portal</a>,
 			updated regularly for public health research and community awareness.
 		</p>
+
+		<DataFreshness health={sourceHealth} frozen={{ encampments: "2026-05-27", waste: "2026-06-30" }} />
 
 		<StatsOverview
 			total={stats.total}
