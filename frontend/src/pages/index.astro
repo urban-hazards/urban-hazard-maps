@@ -8,22 +8,12 @@ import NeighborhoodTable from "../components/NeighborhoodTable"
 import StatsOverview from "../components/StatsOverview.astro"
 import ZipCodeList from "../components/ZipCodeList"
 import BaseLayout from "../layouts/BaseLayout.astro"
-import {
-	fetchDistrictBoundaries,
-	fetchPageStats,
-	fetchSourceHealth,
-} from "../lib/bucket"
+import { fetchDistrictBoundaries, fetchPageStats, fetchSourceHealth } from "../lib/bucket"
 import { disruptionsFromHealth } from "../lib/freshness"
 import { formatNumber } from "../lib/seo"
 import "../styles/global.css"
 
-const [
-	stats,
-	encampmentStats,
-	wasteStats,
-	districtBoundaries,
-	sourceHealth,
-] = await Promise.all([
+const [stats, encampmentStats, wasteStats, districtBoundaries, sourceHealth] = await Promise.all([
 	fetchPageStats("needles"),
 	fetchPageStats("encampments"),
 	fetchPageStats("waste"),
