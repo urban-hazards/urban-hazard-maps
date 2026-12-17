@@ -5,13 +5,16 @@ import type { MarkerData } from "../lib/types"
 
 declare const L: typeof import("leaflet")
 
-interface HeatMapProps {
+interface MapData {
 	needlePoints: number[][]
 	encampmentPoints: number[][]
 	wastePoints: number[][]
 	needleMarkers: MarkerData[]
 	encampmentMarkers: MarkerData[]
 	wasteMarkers: MarkerData[]
+}
+
+interface HeatMapProps {
 	years: number[]
 	encampmentYears: number[]
 	wasteYears: number[]
@@ -116,7 +119,40 @@ function filterPoints(
 	return filtered.map(([lat, lng]) => [lat, lng, 1])
 }
 
-export default function HeatMap({
+/**
+ * Point and marker data is large (many MB), so it is fetched after load from
+ * /data/map.json instead of being serialized into the page as island props.
+ */
+export default function HeatMap(props: HeatMapProps) {
+	const [data, setData] = useState<MapData | null>(null)
+	const [failed, setFailed] = useState(false)
+	useEffect(() => {
+		let live = true
+		fetch("/data/map.json")
+			.then((r) => {
+				if (!r.ok) throw new Error(String(r.status))
+				return r.json() as Promise<MapData>
+			})
+			.then((d) => live && setData(d))
+			.catch(() => live && setFailed(true))
+		return () => {
+			live = false
+		}
+	}, [])
+	if (failed) {
+		return <p role="alert">The map data could not be loaded. Please reload the page.</p>
+	}
+	if (!data) {
+		return (
+			<div style={{ minHeight: 500 }} aria-busy="true">
+				Loading map…
+			</div>
+		)
+	}
+	return <HeatMapInner {...props} {...data} />
+}
+
+function HeatMapInner({
 	needlePoints,
 	encampmentPoints,
 	wastePoints,
@@ -138,7 +174,7 @@ export default function HeatMap({
 	districtBoundaries,
 	basemapKey = "",
 	disruptions = {},
-}: HeatMapProps) {
+}: HeatMapProps & MapData) {
 	const mapRef = useRef<HTMLDivElement>(null)
 	const mapInstance = useRef<L.Map | null>(null)
 	const heatLayerRef = useRef<L.Layer | null>(null)

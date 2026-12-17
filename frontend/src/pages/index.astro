@@ -10,9 +10,7 @@ import ZipCodeList from "../components/ZipCodeList"
 import BaseLayout from "../layouts/BaseLayout.astro"
 import {
 	fetchDistrictBoundaries,
-	fetchMarkers,
 	fetchPageStats,
-	fetchPoints,
 	fetchSourceHealth,
 } from "../lib/bucket"
 import { disruptionsFromHealth } from "../lib/freshness"
@@ -23,24 +21,12 @@ const [
 	stats,
 	encampmentStats,
 	wasteStats,
-	needlePoints,
-	encampmentPoints,
-	wastePoints,
-	needleMarkers,
-	encampmentMarkers,
-	wasteMarkers,
 	districtBoundaries,
 	sourceHealth,
 ] = await Promise.all([
 	fetchPageStats("needles"),
 	fetchPageStats("encampments"),
 	fetchPageStats("waste"),
-	fetchPoints("needles"),
-	fetchPoints("encampments"),
-	fetchPoints("waste"),
-	fetchMarkers("needles"),
-	fetchMarkers("encampments"),
-	fetchMarkers("waste"),
 	fetchDistrictBoundaries(),
 	fetchSourceHealth(),
 ])
@@ -105,12 +91,6 @@ const description = `Interactive heatmap and analysis of ${formatNumber(stats.to
 
 		<HeatMap
 			client:load
-			needlePoints={needlePoints}
-			encampmentPoints={encampmentPoints}
-			wastePoints={wastePoints}
-			needleMarkers={needleMarkers}
-			encampmentMarkers={encampmentMarkers}
-			wasteMarkers={wasteMarkers}
 			years={stats.years}
 			encampmentYears={encampmentStats.years}
 			wasteYears={wasteStats.years}
