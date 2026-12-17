@@ -1,6 +1,8 @@
 import { defineMiddleware } from "astro:middleware"
+import { createHash } from "node:crypto"
 import { promisify } from "node:util"
-import { brotliCompress, gzip } from "node:zlib"
+import { brotliCompress, constants, gzip } from "node:zlib"
+import { pickEncoding } from "./lib/encoding"
 
 const gzipAsync = promisify(gzip)
 const brotliAsync = promisify(brotliCompress)
@@ -11,6 +13,39 @@ const MIN_BYTES = 1024
 // Railway's edge does not compress, and Astro's node adapter does not either,
 // so HTML and the ~8 MB /data/map.json would go out raw. Brotli (quality 4,
 // fast) when accepted, else gzip.
+
+// Compressed copies of large bodies, keyed by encoding + content hash, so a
+// 5-minute-cacheable payload (map.json) is compressed once per data version,
+// not once per request. In-flight work is shared; entries are capped.
+const CACHE_MIN_BYTES = 64 * 1024
+const CACHE_MAX_ENTRIES = 8
+const compressedCache = new Map<string, Promise<Buffer>>()
+
+function compressCached(body: Buffer, enc: "br" | "gzip"): Promise<Buffer> {
+	const run = () =>
+		enc === "br"
+			? brotliAsync(body, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } })
+			: gzipAsync(body, { level: 6 })
+	if (body.length < CACHE_MIN_BYTES) return run()
+	const key = `${enc}:${createHash("sha1").update(body).digest("hex")}`
+	const hit = compressedCache.get(key)
+	if (hit) {
+		// refresh recency
+		compressedCache.delete(key)
+		compressedCache.set(key, hit)
+		return hit
+	}
+	const p = run()
+	p.catch(() => compressedCache.delete(key))
+	compressedCache.set(key, p)
+	while (compressedCache.size > CACHE_MAX_ENTRIES) {
+		const oldest = compressedCache.keys().next().value
+		if (oldest === undefined) break
+		compressedCache.delete(oldest)
+	}
+	return p
+}
+
 async function compress(request: Request, response: Response): Promise<Response> {
 	const type = response.headers.get("content-type") ?? ""
 	if (
@@ -24,21 +59,18 @@ async function compress(request: Request, response: Response): Promise<Response>
 	) {
 		return response
 	}
-	const accept = request.headers.get("accept-encoding") ?? ""
-	const useBr = /\bbr\b/.test(accept)
-	if (!useBr && !/\bgzip\b/.test(accept)) return response
-
-	const body = Buffer.from(await response.arrayBuffer())
+	// Every compressible response varies by Accept-Encoding, including the
+	// identity ones, so shared caches never mix the two.
 	const headers = new Headers(response.headers)
 	headers.append("Vary", "Accept-Encoding")
-	if (body.length < MIN_BYTES) {
+	const enc = pickEncoding(request.headers.get("accept-encoding") ?? "")
+	const body = Buffer.from(await response.arrayBuffer())
+	if (!enc || body.length < MIN_BYTES) {
 		headers.set("Content-Length", String(body.length))
 		return new Response(body, { status: response.status, headers })
 	}
-	const out = useBr
-		? await brotliAsync(body, { params: { 1: 4 } }) // BROTLI_PARAM_QUALITY = 1
-		: await gzipAsync(body, { level: 6 })
-	headers.set("Content-Encoding", useBr ? "br" : "gzip")
+	const out = await compressCached(body, enc)
+	headers.set("Content-Encoding", enc)
 	headers.set("Content-Length", String(out.length))
 	return new Response(out, { status: response.status, headers })
 }
@@ -56,8 +88,8 @@ export const onRequest = defineMiddleware(async ({ request, redirect }, next) =>
 		.trim()
 		.split(":")[0]
 
-	// Redirect non-www to www in production
-	if (host === "urbanhazardmaps.com") {
+	// Redirect non-www to www in production (health probes are exempt)
+	if (host === "urbanhazardmaps.com" && url.pathname !== "/health") {
 		url.protocol = "https:"
 		url.hostname = "www.urbanhazardmaps.com"
 		url.port = ""
