@@ -1,0 +1,14 @@
+# Boston Urban Hazard Maps
+
+> Interactive maps and analysis of sharps (needle) collection, encampment and human waste reports in Boston's 311 system, built from the City of Boston open data portal. Open source (MIT).
+
+## Pages
+- [Home: heatmap of 311 reports](https://www.urbanhazardmaps.com/)
+- [Methodology: how reports are classified](https://www.urbanhazardmaps.com/methodology)
+- [Data quality: what happens after a human waste report](https://www.urbanhazardmaps.com/data-quality)
+- [Mattress pickup data](https://www.urbanhazardmaps.com/mattress)
+- [How the city can fix this](https://www.urbanhazardmaps.com/fix)
+
+## Source
+- [Boston 311 service requests](https://data.boston.gov/dataset/311-service-requests)
+- [Sitemap](https://www.urbanhazardmaps.com/sitemap-index.xml)

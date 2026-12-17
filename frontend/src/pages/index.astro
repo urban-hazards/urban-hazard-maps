@@ -60,7 +60,7 @@ const neighborhoods = addSlugs(stats.hoods)
 const encampmentNeighborhoods = addSlugs(encampmentStats.hoods)
 const wasteNeighborhoods = addSlugs(wasteStats.hoods)
 
-const title = `Boston Urban Hazard Maps — ${formatNumber(stats.total + encampmentStats.total)} Reports Analyzed`
+const title = `Boston Sharps, Encampment & Human Waste 311 Map — ${formatNumber(stats.total + encampmentStats.total)} Reports`
 const description = `Interactive heatmap and analysis of ${formatNumber(stats.total)} sharps and ${formatNumber(encampmentStats.total)} encampment reports from Boston's 311 system across ${stats.hoods.length} neighborhoods. Data from ${stats.years[0]}–${stats.years[stats.years.length - 1]}.`
 ---
 
@@ -70,9 +70,13 @@ const description = `Interactive heatmap and analysis of ${formatNumber(stats.to
 	name: "Boston Urban Hazard Maps",
 	description: "Interactive analysis of sharps collection and encampment requests reported through Boston's 311 system. Derived from open municipal data.",
 	url: "https://www.urbanhazardmaps.com",
+	isBasedOn: "https://data.boston.gov/dataset/311-service-requests",
 	license: "https://opensource.org/licenses/MIT",
+	keywords: ["Boston", "311", "sharps", "needles", "encampments", "human waste", "heatmap", "open data"],
+	spatialCoverage: { "@type": "Place", name: "Boston, Massachusetts" },
+	temporalCoverage: `${stats.years[0]}/${stats.years[stats.years.length - 1]}`,
+	dateModified: stats.generated,
 	creator: { "@type": "Organization", name: "Urban Hazards" },
-	distribution: { "@type": "DataDownload", encodingFormat: "application/json", contentUrl: "https://www.urbanhazardmaps.com/api/stats" },
 }}>
 	<Header generated={stats.generated} />
 	<DataFreshness health={sourceHealth} frozen={{ encampments: "2026-05-27", waste: "2026-06-30" }} />
@@ -140,6 +144,21 @@ const description = `Interactive heatmap and analysis of ${formatNumber(stats.to
 				</p>
 			</div>
 		</noscript>
+
+		<section class="section" aria-label="Boston neighborhoods">
+			<h2 class="section-title">Sharps Requests by Boston Neighborhood</h2>
+			<p>
+				Browse sharps collection request counts and city response times for each of
+				Boston's {stats.hoods.length} 311 neighborhoods.
+			</p>
+			<div class="hood-links">
+				{neighborhoods.map((h) => (
+					<a href={`/neighborhoods/${h.slug}`} class="hood-link">
+						{h.name} <span class="hood-link-count">({formatNumber(h.count)})</span>
+					</a>
+				))}
+			</div>
+		</section>
 
 		<section class="section" aria-label="Trend charts">
 			<h2 class="section-title">Trends &amp; Patterns</h2>

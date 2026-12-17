@@ -19,10 +19,10 @@ const neighborhood = stats.hoods.find((h) => {
 })
 
 if (!neighborhood) {
-	return Astro.redirect("/")
+	return new Response("Neighborhood not found", { status: 404 })
 }
 
-const title = `${neighborhood.name} — Sharps Collection Requests | Boston 311`
+const title = `${neighborhood.name}, Boston — Sharps Collection Requests (311 Data)`
 const description = `${neighborhood.name} has ${formatNumber(neighborhood.count)} sharps collection requests (${neighborhood.pct}% of citywide total). Top location: ${neighborhood.top_street}. Average response time: ${neighborhood.avg_resp} hours.`
 ---
 
