@@ -4,8 +4,15 @@ import json
 from datetime import date
 from typing import Any
 
+import pytest
+
+from pipeline import open311_loader, storage
 from pipeline.enricher import enrich_records
-from pipeline.open311_loader import load_descriptions_from_s3, load_records_from_s3
+from pipeline.open311_loader import (
+    load_descriptions_from_s3,
+    load_records_from_s3,
+    normalize_open311_record,
+)
 
 START, END = date(2026, 11, 1), date(2026, 11, 30)
 
@@ -17,11 +24,23 @@ def _ticket(ticket_id: str, updated: str, status: str = "open", description: str
         "updated_datetime": updated,
         "status": status,
         "description": description,
+        "service_name": "Needle Cleanup",
+        "service_code": "needle",
+        "address": "1 Main St, Roxbury, Ma, 02119",
+        "lat": 42.33,
+        "long": -71.08,
     }
 
 
 ORIGINAL = _ticket("1", "2026-11-22T11:00:00Z")
 CLOSED = _ticket("1", "2026-12-01T09:00:00Z", "closed", "second")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cache() -> None:
+    cache = getattr(open311_loader, "_UPDATES_CACHE", None)
+    if cache is not None:
+        cache.clear()
 
 
 def _put(s3_bucket: Any, key: str, body: Any) -> None:
@@ -106,3 +125,68 @@ def test_enricher_does_not_blank_a_cached_description(s3_bucket: Any) -> None:
     _originals(s3_bucket)
     _put(s3_bucket, "open311/_updates/2026-12-02.json", [{**CLOSED, "description": None}])
     assert _enrich({"1": "cached"}) == "cached"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": ["closed"]},
+        {"status": None},
+        {"status": ""},
+        {"address": {"street": "x"}},
+        {"address": None},
+        {"service_name": 7},
+        {"service_code": None},
+        {"requested_datetime": None},
+        {"requested_datetime": "soon"},
+        {"lat": "north"},
+        {"lat": None},
+        {"long": True},
+        {"description": {"text": "x"}},
+        {"media_url": 1},
+        {"status_notes": []},
+    ],
+)
+def test_a_version_with_a_wrong_or_missing_field_keeps_the_original(s3_bucket: Any, change: dict[str, Any]) -> None:
+    _originals(s3_bucket)
+    _put(s3_bucket, "open311/_updates/2026-12-02.json", [{**CLOSED, **change}])
+    assert _load() == [{**ORIGINAL, "_open311_slug": "needles"}]
+    normalize_open311_record(_load()[0])
+
+
+def test_a_partial_version_keeps_the_original_and_an_older_good_one_is_used(s3_bucket: Any) -> None:
+    _originals(s3_bucket)
+    partial = {"service_request_id": "1", "updated_datetime": "2026-12-09T00:00:00Z"}
+    _put(s3_bucket, "open311/_updates/2026-12-02.json", [CLOSED])
+    _put(s3_bucket, "open311/_updates/2026-12-09.json", [partial])
+    assert _load()[0]["status"] == "closed"
+
+
+def test_update_files_are_read_once_across_both_loads(s3_bucket: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    _originals(s3_bucket)
+    _put(s3_bucket, "open311/_updates/20261202T000000Z-a.json", [CLOSED])
+    reads: list[str] = []
+    real = storage.read_json
+
+    def counting(key: str, bucket: str | None = None) -> Any:
+        reads.append(key)
+        return real(key, bucket)
+
+    monkeypatch.setattr(storage, "read_json", counting)
+    _load()
+    load_descriptions_from_s3(["needles"], date(2026, 11, 20), date(2026, 11, 25))
+    assert [k for k in reads if "_updates" in k] == ["open311/_updates/20261202T000000Z-a.json"]
+
+
+def test_a_new_update_file_is_seen_by_the_next_load(s3_bucket: Any) -> None:
+    _originals(s3_bucket)
+    assert _load()[0]["status"] == "open"
+    _put(s3_bucket, "open311/_updates/_backfill/20261202T000000Z-a-from-x.json", [CLOSED])
+    assert _load()[0]["status"] == "closed"
+
+
+def test_state_files_are_not_read_as_tickets(s3_bucket: Any) -> None:
+    _originals(s3_bucket)
+    for name in ("_lock.json", "_last_good.json", "_backfill_checkpoint.json"):
+        _put(s3_bucket, f"open311/_updates/{name}", [CLOSED])
+    assert _load()[0]["status"] == "open"

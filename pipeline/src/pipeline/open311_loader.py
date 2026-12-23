@@ -1,9 +1,10 @@
 """Load scraped Open311 data from S3 for bulk description enrichment."""
 
 import logging
+import math
 import re
 from collections.abc import Iterator
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from typing import Any
 
 from pipeline import storage
@@ -13,6 +14,9 @@ logger = logging.getLogger(__name__)
 
 # Pattern to extract date from S3 key like "open311/street-cleaning/2024-01-15.json"
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\.json$")
+
+# Latest versions from open311/_updates/, keyed by the file list they came from.
+_UPDATES_CACHE: dict[tuple[str, ...], dict[str, dict[str, Any]]] = {}
 
 
 def _updated_at(record: dict[str, Any]) -> datetime:
@@ -24,35 +28,94 @@ def _updated_at(record: dict[str, Any]) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def _load_updates(start_date: date, end_date: date) -> dict[str, dict[str, Any]]:
-    """Latest version of each ticket in open311/_updates/, keyed by ticket id.
+def _has_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
-    Only tickets requested within the range (plus a day for time zones) are kept,
-    to bound memory. Unreadable or malformed files and entries are skipped, which
-    leaves the original version in use.
+
+def _is_time(value: Any) -> bool:
+    try:
+        datetime.fromisoformat(str(value))
+    except ValueError:
+        return False
+    return True
+
+
+def _is_coordinate(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except ValueError:
+        return False
+
+
+def _is_usable_update(record: Any) -> bool:
+    """True when every field the pipeline reads is present and of the right type."""
+    if not isinstance(record, dict):
+        return False
+    ticket_id = record.get("service_request_id")
+    if not isinstance(ticket_id, str | int) or not ticket_id:
+        return False
+    if not all(_has_text(record.get(k)) for k in ("status", "service_name", "service_code")):
+        return False
+    if not all(_is_time(record.get(k)) for k in ("requested_datetime", "updated_datetime")):
+        return False
+    optional = ("address", "zipcode", "description", "media_url", "status_notes")
+    if not all(isinstance(record.get(k), str | None) for k in optional):
+        return False
+    return _is_coordinate(record.get("lat")) and _is_coordinate(record.get("long"))
+
+
+def _may_replace(newer: dict[str, Any], original: dict[str, Any]) -> bool:
+    """At least as new, and not missing a location the original has."""
+    if _updated_at(newer) < _updated_at(original):
+        return False
+    return all(newer.get(k) not in (None, "") or original.get(k) in (None, "") for k in ("address", "lat", "long"))
+
+
+def _load_updates() -> dict[str, dict[str, Any]]:
+    """Latest usable version of each ticket in open311/_updates/, keyed by ticket id.
+
+    The scraper never rewrites a data file, so the result is reused for as long as
+    the list of files is the same: one pipeline run reads them once. Unreadable
+    files and unusable entries are skipped, which leaves the original in use.
+    Names starting "_" are the scraper's marker, checkpoint and lock.
     """
     prefix = f"{OPEN311_SCRAPER_PREFIX}/_updates/"
-    first = (start_date - timedelta(days=1)).isoformat()
-    last = (end_date + timedelta(days=1)).isoformat()
-    latest: dict[str, dict[str, Any]] = {}
+    keys = tuple(
+        sorted(
+            (
+                key
+                for key in storage.list_keys(prefix)
+                if key.startswith(prefix) and key.endswith(".json") and not key.rsplit("/", 1)[1].startswith("_")
+            ),
+            key=lambda key: key.rsplit("/", 1)[1],
+        )
+    )
+    if keys in _UPDATES_CACHE:
+        return _UPDATES_CACHE[keys]
 
-    for key in sorted(storage.list_keys(prefix)):
-        if not key.startswith(prefix) or not _DATE_RE.search(key):
-            continue
+    latest: dict[str, dict[str, Any]] = {}
+    for key in keys:
         records = storage.read_json(key)
         if not isinstance(records, list):
             logger.warning("Skipping unreadable Open311 update file %s", key)
             continue
+        skipped = 0
         for record in records:
-            if not isinstance(record, dict) or not record.get("service_request_id"):
-                continue
-            requested = str(record.get("requested_datetime") or "")[:10]
-            if requested and not first <= requested <= last:
+            if not _is_usable_update(record):
+                skipped += 1
                 continue
             ticket_id = str(record["service_request_id"])
             if ticket_id not in latest or _updated_at(record) >= _updated_at(latest[ticket_id]):
                 latest[ticket_id] = record
+        if skipped:
+            logger.warning("Skipped %d unusable entries in %s", skipped, key)
 
+    _UPDATES_CACHE.clear()
+    _UPDATES_CACHE[keys] = latest
     return latest
 
 
@@ -69,7 +132,7 @@ def _iter_day_records(
     Shared iteration logic for both description-only and full-record loaders.
     Skips records without a service_request_id.
     """
-    updates = _load_updates(start_date, end_date)
+    updates = _load_updates()
 
     for slug in slugs:
         prefix = f"{OPEN311_SCRAPER_PREFIX}/{slug}/"
@@ -95,7 +158,7 @@ def _iter_day_records(
                 if not record.get("service_request_id"):
                     continue
                 newer = updates.get(str(record["service_request_id"]))
-                if newer is not None and _updated_at(newer) >= _updated_at(record):
+                if newer is not None and _may_replace(newer, record):
                     yield slug, newer, True
                 else:
                     yield slug, record, False
