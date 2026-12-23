@@ -15,8 +15,8 @@ logger = logging.getLogger(__name__)
 # Pattern to extract date from S3 key like "open311/street-cleaning/2024-01-15.json"
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\.json$")
 
-# Latest versions from open311/_updates/, keyed by the file list they came from.
-_UPDATES_CACHE: dict[tuple[str, ...], dict[str, dict[str, Any]]] = {}
+# Versions from open311/_updates/, keyed by the file list they came from.
+_UPDATES_CACHE: dict[tuple[str, ...], dict[str, list[dict[str, Any]]]] = {}
 
 
 def _updated_at(record: dict[str, Any]) -> datetime:
@@ -33,8 +33,10 @@ def _has_text(value: Any) -> bool:
 
 
 def _is_time(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
     try:
-        datetime.fromisoformat(str(value))
+        datetime.fromisoformat(value)
     except ValueError:
         return False
     return True
@@ -47,7 +49,7 @@ def _is_coordinate(value: Any) -> bool:
         return False
     try:
         return math.isfinite(float(value))
-    except ValueError:
+    except (ValueError, OverflowError):
         return False
 
 
@@ -56,7 +58,7 @@ def _is_usable_update(record: Any) -> bool:
     if not isinstance(record, dict):
         return False
     ticket_id = record.get("service_request_id")
-    if not isinstance(ticket_id, str | int) or not ticket_id:
+    if isinstance(ticket_id, bool) or not isinstance(ticket_id, str | int) or not ticket_id:
         return False
     if not all(_has_text(record.get(k)) for k in ("status", "service_name", "service_code")):
         return False
@@ -68,18 +70,29 @@ def _is_usable_update(record: Any) -> bool:
     return _is_coordinate(record.get("lat")) and _is_coordinate(record.get("long"))
 
 
+_LOCATION_FIELDS = ("address", "lat", "long")
+
+
+def _located(record: dict[str, Any]) -> frozenset[str]:
+    return frozenset(k for k in _LOCATION_FIELDS if record.get(k) not in (None, ""))
+
+
 def _may_replace(newer: dict[str, Any], original: dict[str, Any]) -> bool:
     """At least as new, and not missing a location the original has."""
     if _updated_at(newer) < _updated_at(original):
         return False
-    return all(newer.get(k) not in (None, "") or original.get(k) in (None, "") for k in ("address", "lat", "long"))
+    return _located(original) <= _located(newer)
 
 
-def _load_updates() -> dict[str, dict[str, Any]]:
-    """Latest usable version of each ticket in open311/_updates/, keyed by ticket id.
+def _load_updates() -> dict[str, list[dict[str, Any]]]:
+    """Usable versions of each ticket in open311/_updates/, newest first, by ticket id.
+
+    For each ticket only the newest version per set of location fields present is
+    kept, which is enough to find the newest one that may replace an original.
 
     The scraper never rewrites a data file, so the result is reused for as long as
-    the list of files is the same: one pipeline run reads them once. Unreadable
+    the list of files is the same: one pipeline run reads them once. A load in
+    which a file failed to read is not kept, so the next one tries again. Unreadable
     files and unusable entries are skipped, which leaves the original in use.
     Names starting "_" are the scraper's marker, checkpoint and lock.
     """
@@ -97,26 +110,33 @@ def _load_updates() -> dict[str, dict[str, Any]]:
     if keys in _UPDATES_CACHE:
         return _UPDATES_CACHE[keys]
 
-    latest: dict[str, dict[str, Any]] = {}
+    latest: dict[str, dict[frozenset[str], dict[str, Any]]] = {}
+    complete = True
     for key in keys:
         records = storage.read_json(key)
         if not isinstance(records, list):
             logger.warning("Skipping unreadable Open311 update file %s", key)
+            complete = False
             continue
         skipped = 0
         for record in records:
             if not _is_usable_update(record):
                 skipped += 1
                 continue
-            ticket_id = str(record["service_request_id"])
-            if ticket_id not in latest or _updated_at(record) >= _updated_at(latest[ticket_id]):
-                latest[ticket_id] = record
+            versions = latest.setdefault(str(record["service_request_id"]), {})
+            located = _located(record)
+            if located not in versions or _updated_at(record) >= _updated_at(versions[located]):
+                versions[located] = record
         if skipped:
             logger.warning("Skipped %d unusable entries in %s", skipped, key)
 
+    result = {
+        ticket_id: sorted(versions.values(), key=_updated_at, reverse=True) for ticket_id, versions in latest.items()
+    }
     _UPDATES_CACHE.clear()
-    _UPDATES_CACHE[keys] = latest
-    return latest
+    if complete:
+        _UPDATES_CACHE[keys] = result
+    return result
 
 
 def _iter_day_records(
@@ -157,8 +177,9 @@ def _iter_day_records(
             for record in records:
                 if not record.get("service_request_id"):
                     continue
-                newer = updates.get(str(record["service_request_id"]))
-                if newer is not None and _may_replace(newer, record):
+                versions = updates.get(str(record["service_request_id"]), [])
+                newer = next((v for v in versions if _may_replace(v, record)), None)
+                if newer is not None:
                     yield slug, newer, True
                 else:
                     yield slug, record, False

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from pipeline import open311_loader, storage
+from pipeline.cleaner import clean
 from pipeline.enricher import enrich_records
 from pipeline.open311_loader import (
     load_descriptions_from_s3,
@@ -190,3 +191,65 @@ def test_state_files_are_not_read_as_tickets(s3_bucket: Any) -> None:
     for name in ("_lock.json", "_last_good.json", "_backfill_checkpoint.json"):
         _put(s3_bucket, f"open311/_updates/{name}", [CLOSED])
     assert _load()[0]["status"] == "open"
+
+
+def _through_the_pipeline() -> Any:
+    """Load, normalize, enrich and clean, as a pipeline run does."""
+    rows = [normalize_open311_record(r) for r in _load()]
+    enriched, _ = enrich_records(rows, {}, delay=0, slugs=["needles"])
+    return [clean(r) for r in enriched]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"requested_datetime": 20261122},
+        {"updated_datetime": 20261201},
+        {"lat": 10**400},
+        {"long": -(10**400)},
+        {"lat": float("nan")},
+        {"long": float("inf")},
+        {"lat": "1e999"},
+        {"service_request_id": True},
+    ],
+)
+def test_an_unreadable_value_keeps_the_original_all_the_way_through(s3_bucket: Any, change: dict[str, Any]) -> None:
+    _originals(
+        s3_bucket, ORIGINAL if "service_request_id" not in change else {**ORIGINAL, "service_request_id": "True"}
+    )
+    _put(s3_bucket, "open311/_updates/2026-12-02.json", [{**CLOSED, **change}])
+    assert _load()[0]["status"] == "open"
+    assert _through_the_pipeline()[0] is not None
+
+
+def test_an_accepted_update_survives_enrichment_and_the_cleaner(s3_bucket: Any) -> None:
+    _originals(s3_bucket)
+    _put(s3_bucket, "open311/_updates/2026-12-02.json", [{**CLOSED, "lat": "42.33", "long": "-71.08"}])
+    assert _load()[0]["status"] == "closed"
+    assert _through_the_pipeline()[0] is not None
+
+
+@pytest.mark.parametrize("missing", ["lat", "long", "address"])
+def test_a_newer_version_without_a_location_does_not_hide_an_earlier_good_one(s3_bucket: Any, missing: str) -> None:
+    _originals(s3_bucket)
+    _put(s3_bucket, "open311/_updates/2026-12-02.json", [CLOSED])
+    later = {**CLOSED, "updated_datetime": "2026-12-03T00:00:00Z", "description": "third", missing: None}
+    _put(s3_bucket, "open311/_updates/2026-12-03.json", [later])
+    assert _load()[0]["description"] == "second"
+
+
+def test_a_load_with_a_failed_read_is_not_cached(s3_bucket: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    _originals(s3_bucket)
+    _put(s3_bucket, "open311/_updates/2026-12-02.json", [CLOSED])
+    real = storage.read_json
+    failures = [True]
+
+    def flaky(key: str, bucket: str | None = None) -> Any:
+        if "_updates" in key and failures:
+            failures.pop()
+            return None
+        return real(key, bucket)
+
+    monkeypatch.setattr(storage, "read_json", flaky)
+    assert _load()[0]["status"] == "open"
+    assert _load()[0]["status"] == "closed"
