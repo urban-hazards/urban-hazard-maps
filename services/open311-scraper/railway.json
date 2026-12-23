@@ -1,4 +1,7 @@
 {
   "$schema": "https://railway.com/railway.schema.json",
-  "deploy": { "cronSchedule": "0 6 * * *" }
+  "deploy": {
+    "cronSchedule": "0 6 * * *",
+    "startCommand": "sh -c 'python fetch.py --coordinate-sweep; d=$?; python fetch.py --updates; u=$?; [ \"$d\" -ne 0 ] && exit \"$d\"; exit \"$u\"'"
+  }
 }

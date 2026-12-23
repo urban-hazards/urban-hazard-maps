@@ -24,6 +24,11 @@ Usage:
     python fetch.py --type needles         # fetch only needle tickets
     python fetch.py --start 2025-01-01     # fetch from a specific date
     python fetch.py --dry-run              # show plan without fetching
+    python fetch.py --updates              # tickets changed since the last good run
+    python fetch.py --updates-backfill 90  # one-time catch-up: changed in the last 90 days
+
+Updates are stored under open311/_updates/ only; the day files above are never
+rewritten, so the first-seen version of every ticket is kept.
 """
 
 import argparse
@@ -35,6 +40,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 
@@ -210,6 +216,20 @@ PAUSE_FALLBACK_STALE_SECONDS = 2 * 3600  # 2 hours
 # and log rather than wait indefinitely.
 PAUSE_MAX_WAIT_SECONDS = 3 * 3600  # 3 hours
 
+
+# --- Updates mode: later versions of already-saved tickets. ---
+
+# Data files have unique names and are never rewritten. Names starting "_" are state.
+UPDATES_PREFIX = "open311/_updates/"
+UPDATES_BACKFILL_PREFIX = UPDATES_PREFIX + "_backfill/"
+UPDATES_MARKER_KEY = UPDATES_PREFIX + "_last_good.json"
+UPDATES_CHECKPOINT_KEY = UPDATES_PREFIX + "_backfill_checkpoint.json"
+UPDATES_LOCK_KEY = UPDATES_PREFIX + "_lock.json"
+UPDATES_LOCK_LIFETIME = timedelta(minutes=30)  # renewed before every request
+UPDATES_MAX_SLICE = timedelta(days=1)  # the API caps a range at 90 days
+UPDATES_OVERLAP = timedelta(hours=24)
+# With no marker yet: one day plus the overlap. Older changes are the backfill's job.
+UPDATES_FIRST_LOOKBACK = timedelta(hours=48)
 
 # --- Rate limiting (API allows 10 req/min = 1 every 6s) ---
 
@@ -1113,6 +1133,323 @@ def run_sweep(s3, start: date, end: date, delay: float, dry_run: bool) -> dict:
     return stats
 
 
+# --- Updates mode ---
+
+
+def _updated_at(record: dict) -> datetime:
+    """updated_datetime as an aware datetime; missing or unparsable sorts oldest."""
+    try:
+        parsed = datetime.fromisoformat(str(record.get("updated_datetime")).replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def newest_by_id(records: Iterable[dict]) -> list[dict]:
+    """One record per service_request_id, newest updated_datetime wins (ties: later one)."""
+    newest: dict[str, dict] = {}
+    for record in records:
+        ticket_id = str(record.get("service_request_id") or "")
+        if not ticket_id:
+            continue
+        if ticket_id not in newest or _updated_at(record) >= _updated_at(newest[ticket_id]):
+            newest[ticket_id] = record
+    return list(newest.values())
+
+
+def _read_json_or_none(s3, key: str):
+    """None only when the object does not exist. Any other problem raises, so an
+    unreadable object is never mistaken for a missing one and overwritten."""
+    try:
+        resp = s3.get_object(Bucket=BUCKET, Key=key)
+    except Exception as e:
+        if _is_not_found(e):
+            return None
+        raise
+    return json.loads(resp["Body"].read())
+
+
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _parse_time(text: str) -> datetime:
+    """An ISO time that carries an offset; raises ValueError otherwise."""
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError(f"time without an offset: {text}")
+    return parsed.astimezone(timezone.utc)
+
+
+def _is_condition_failed(e: Exception) -> bool:
+    response = getattr(e, "response", None) or {}
+    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    code = response.get("Error", {}).get("Code")
+    return status in (409, 412) or code in ("PreconditionFailed", "ConditionalRequestConflict")
+
+
+class LockHeld(Exception):
+    pass
+
+
+class UpdatesLock:
+    """One updates or backfill run at a time.
+
+    Every write of the lock object is conditional (create-if-absent, or
+    replace-only-this-version), so two runs cannot both get it. It is never
+    deleted: the owner releases it by writing an already-expired time.
+    """
+
+    def __init__(self, s3):
+        self.s3 = s3
+        self.owner = uuid.uuid4().hex
+        self.etag = ""
+
+    def _write(self, lifetime: timedelta, **condition) -> None:
+        body = json.dumps({
+            "owner": self.owner,
+            "expires": (datetime.now(timezone.utc) + lifetime).isoformat(),
+        }).encode("utf-8")
+        response = self.s3.put_object(
+            Bucket=BUCKET, Key=UPDATES_LOCK_KEY, Body=body, ContentType="application/json", **condition
+        )
+        self.etag = response["ETag"]
+
+    def __enter__(self):
+        try:
+            current = self.s3.get_object(Bucket=BUCKET, Key=UPDATES_LOCK_KEY)
+        except Exception as e:
+            if not _is_not_found(e):
+                raise
+            condition = {"IfNoneMatch": "*"}
+        else:
+            try:
+                expires = _parse_time(json.loads(current["Body"].read())["expires"])
+            except Exception:
+                expires = current["LastModified"] + UPDATES_LOCK_LIFETIME
+            if expires > datetime.now(timezone.utc):
+                raise LockHeld(f"another updates or backfill run holds the lock until {expires.isoformat()}")
+            condition = {"IfMatch": current["ETag"]}
+        try:
+            self._write(UPDATES_LOCK_LIFETIME, **condition)
+        except Exception as e:
+            if _is_condition_failed(e):
+                raise LockHeld("another run took the lock first") from e
+            raise
+        return self
+
+    def renew(self) -> None:
+        """Extend the lock; raises if another run has taken it since."""
+        self._write(UPDATES_LOCK_LIFETIME, IfMatch=self.etag)
+
+    def __exit__(self, *_exc):
+        try:
+            self._write(timedelta(0), IfMatch=self.etag)
+        except Exception as e:
+            log.warning("Could not release the updates lock: %s (it expires by itself)", e)
+
+
+class UpdatesReader:
+    """Reads tickets by update time, one request per slice of time.
+
+    A slice is accepted only when it returns fewer than 100 tickets, so that one
+    response is the whole slice and no page can shift. The API includes
+    updated_after and excludes updated_before, so neighbouring slices share their
+    edge and leave no gap.
+    """
+
+    def __init__(self, delay: float, lock: UpdatesLock, before_request=None):
+        self.delay = delay
+        self.lock = lock
+        self.before_request = before_request
+        self.requests = 0
+
+    def read(self, start: datetime, end: datetime) -> list[dict]:
+        """Every ticket with start <= updated_datetime < end; raises on any doubt."""
+        records: list[dict] = []
+        width = timedelta(hours=1)
+        cursor = start
+        while cursor < end:
+            upper = min(cursor + width, end)
+            batch = self._request(cursor, upper)
+            seconds = int((upper - cursor).total_seconds())
+            if len(batch) >= 100:
+                if seconds <= 1:
+                    raise RuntimeError(f"100 or more tickets updated at {cursor.strftime(STAMP)}; cannot split")
+                width = timedelta(seconds=seconds // 2)
+                continue
+            records.extend(batch)
+            cursor = upper
+            # Aim the next slice at about 70 tickets, growing at most four times.
+            wanted = seconds * min(4.0, 70 / max(len(batch), 1))
+            width = min(timedelta(seconds=max(1, int(wanted))), UPDATES_MAX_SLICE)
+        return records
+
+    def _request(self, after: datetime, before: datetime) -> list[dict]:
+        params = urllib.parse.urlencode({
+            "updated_after": after.strftime(STAMP),
+            "updated_before": before.strftime(STAMP),
+            "per_page": 100,
+            "page": 1,
+        })
+        url = f"{OPEN311_BASE}/requests.json?{params}"
+        for _attempt in range(MAX_RETRIES):
+            if self.requests:
+                time.sleep(self.delay)
+            if self.before_request:
+                self.before_request()
+            self.lock.renew()
+            self.requests += 1
+            data, retry_after = _do_request(url)
+            if data is not None:
+                return _checked_page(data)
+            wait = min(retry_after or 60, MAX_DELAY)
+            log.info("  RATE LIMITED, waiting %ds", wait)
+            time.sleep(wait)
+        raise RuntimeError(f"gave up after {MAX_RETRIES} rate-limit retries")
+
+
+def _checked_page(data) -> list[dict]:
+    if not isinstance(data, list):
+        raise ValueError(f"API did not return a list: {str(data)[:200]}")
+    for record in data:
+        if not isinstance(record, dict) or not record.get("service_request_id"):
+            raise ValueError(f"API returned a ticket without an id: {str(record)[:200]}")
+        _parse_time(str(record.get("updated_datetime")))
+    return data
+
+
+def _publish(s3, key: str, records: list[dict]) -> None:
+    """Write a new file, never replacing one, and confirm it reads back."""
+    body = json.dumps(records, separators=(",", ":")).encode("utf-8")
+    s3.put_object(
+        Bucket=BUCKET, Key=key, Body=body, ContentType="application/json",
+        Metadata={"record-count": str(len(records))}, IfNoneMatch="*",
+    )
+    if _read_json_or_none(s3, key) != records:
+        raise RuntimeError(f"{key} did not read back as written")
+
+
+def _put_state(s3, key: str, value: dict) -> None:
+    s3.put_object(Bucket=BUCKET, Key=key, Body=json.dumps(value).encode("utf-8"),
+                  ContentType="application/json")
+    if _read_json_or_none(s3, key) != value:
+        raise RuntimeError(f"{key} did not read back as written")
+
+
+def run_updates(s3, delay: float, dry_run: bool = False, now: datetime | None = None,
+                yield_to_pause: bool = True) -> bool:
+    """Save every ticket updated since the last good run. True on success.
+
+    All or nothing: the new file is written only after the whole window has been
+    read, and the marker moves only after that file has been read back. Waits while the daily job's pause key is set, unless this run set it
+    itself (yield_to_pause=False).
+    """
+    now = (now or datetime.now(timezone.utc)).replace(microsecond=0)
+    try:
+        if dry_run:
+            log.info("[updates] dry run: nothing requested or written")
+            return True
+        with UpdatesLock(s3) as lock:
+            marker = _read_json_or_none(s3, UPDATES_MARKER_KEY)
+            if marker is None:
+                after = now - UPDATES_FIRST_LOOKBACK
+            else:
+                after = _parse_time(marker["updated_before"]) - UPDATES_OVERLAP
+            log.info("[updates] %s to %s", after.strftime(STAMP), now.strftime(STAMP))
+            reader = UpdatesReader(delay, lock, before_request=(lambda: wait_if_paused(s3)) if yield_to_pause else None)
+            records = newest_by_id(reader.read(after, now))
+            lock.renew()
+            if records:
+                key = f"{UPDATES_PREFIX}{now:%Y%m%dT%H%M%SZ}-{lock.owner[:8]}.json"
+                _publish(s3, key, records)
+                log.info("[updates] saved %s (%d tickets, %d requests)", key, len(records), reader.requests)
+            lock.renew()
+            _put_state(s3, UPDATES_MARKER_KEY, {"updated_before": now.strftime(STAMP)})
+    except Exception as e:
+        log.error("[updates] failed: %s (last-good marker not advanced)", e)
+        return False
+    return True
+
+
+def _backfill_window(s3, days: int, now: datetime) -> tuple[datetime, datetime, datetime]:
+    """(start, cursor, end): the unfinished run's window, else a new one."""
+    try:
+        state = _read_json_or_none(s3, UPDATES_CHECKPOINT_KEY)
+        if state and state["days"] == days:
+            start, through, end = (_parse_time(state[k]) for k in ("start", "through", "end"))
+            done = state["done"]
+            if not (start <= through <= end and done is (through == end)):
+                raise ValueError(f"inconsistent: {state}")
+            if not done:
+                return start, through, end
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
+        log.warning("[backfill] unreadable checkpoint (%s); starting over", e)
+    return now - timedelta(days=days), now - timedelta(days=days), now
+
+
+def run_updates_backfill(s3, days: int, delay: float, dry_run: bool = False,
+                         now: datetime | None = None) -> bool:
+    """Save every ticket updated in the last `days` days, whenever it was created.
+
+    Walks update time a day at a time, oldest first. Each finished day is saved
+    and checkpointed, so an interrupted run resumes. True when all are done.
+    """
+    now = (now or datetime.now(timezone.utc)).replace(microsecond=0)
+    try:
+        if dry_run:
+            log.info("[backfill] dry run: nothing requested or written")
+            return True
+        with UpdatesLock(s3) as lock:
+            start, cursor, end = _backfill_window(s3, days, now)
+            reader = UpdatesReader(delay, lock, before_request=lambda: wait_if_paused(s3))
+            while cursor < end:
+                upper = min(cursor + timedelta(days=1), end)
+                records = newest_by_id(reader.read(cursor, upper))
+                lock.renew()
+                if records:
+                    key = (f"{UPDATES_BACKFILL_PREFIX}{now:%Y%m%dT%H%M%SZ}-{lock.owner[:8]}"
+                           f"-from-{cursor:%Y%m%dT%H%M%SZ}.json")
+                    _publish(s3, key, records)
+                lock.renew()
+                _put_state(s3, UPDATES_CHECKPOINT_KEY, {
+                    "days": days, "start": start.strftime(STAMP), "through": upper.strftime(STAMP),
+                    "end": end.strftime(STAMP), "done": upper >= end,
+                })
+                log.info("[backfill] through %s: %d tickets", upper.strftime(STAMP), len(records))
+                cursor = upper
+            # Changes made after `end` are the daily run's. Without a marker, or with
+            # one inside this window, move it here so that run starts from here.
+            marker = _read_json_or_none(s3, UPDATES_MARKER_KEY)
+            if marker is None or start <= _parse_time(marker["updated_before"]) < end:
+                _put_state(s3, UPDATES_MARKER_KEY, {"updated_before": end.strftime(STAMP)})
+    except Exception as e:
+        log.error("[backfill] stopped: %s (run again to resume)", e)
+        return False
+    return True
+
+
+def _write_pause(s3) -> bool:
+    """Ask a concurrent --sweep or backfill to yield the shared request budget.
+    A failure is logged, not fatal."""
+    try:
+        pause_body = json.dumps({
+            "set_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "ttl_seconds": PAUSE_TTL_SECONDS,
+        }).encode("utf-8")
+        s3.put_object(Bucket=BUCKET, Key=SWEEP_PAUSE_KEY, Body=pause_body, ContentType="application/json")
+        return True
+    except Exception as e:
+        log.warning("Could not write sweep pause object: %s (continuing anyway)", e)
+        return False
+
+
+def _clear_pause(s3) -> None:
+    try:
+        s3.delete_object(Bucket=BUCKET, Key=SWEEP_PAUSE_KEY)
+    except Exception as e:
+        log.warning("Could not delete sweep pause object: %s", e)
+
+
 def summarize_stats(all_stats: list[dict]) -> dict:
     """Aggregate per-type stats, tolerating slugs that errored out.
 
@@ -1156,13 +1493,38 @@ def main():
                              "yields the shared rate-limit budget. Off by default so a normal "
                              "per-type run never touches the pause key; Railway's daily cron "
                              "should add this flag once the backfill sweep starts running.")
+    parser.add_argument("--updates", action="store_true",
+                        help="Save tickets updated since the last good run to open311/_updates/")
+    parser.add_argument("--updates-backfill", type=int, nargs="?", const=90, default=None, metavar="DAYS",
+                        help="Save tickets updated in the last DAYS days (default 90) to open311/_updates/")
     args = parser.parse_args()
+
+    updates_mode = args.updates or args.updates_backfill is not None
+    other_mode = args.sweep or args.verify or args.type
+    if updates_mode and (other_mode or (args.updates and args.updates_backfill is not None)):
+        parser.error("--updates and --updates-backfill run alone")
 
     if not BUCKET:
         log.error("BUCKET env var not set. Need S3/Tigris credentials.")
         sys.exit(1)
 
     s3 = get_s3_client()
+
+    if args.updates:
+        paused = args.coordinate_sweep and not args.dry_run and _write_pause(s3)
+        try:
+            ok = run_updates(s3, args.delay, args.dry_run, yield_to_pause=not paused)
+        finally:
+            if paused:
+                _clear_pause(s3)
+        if not ok:
+            sys.exit(1)
+        return
+    if args.updates_backfill is not None:
+        if not run_updates_backfill(s3, args.updates_backfill, args.delay, args.dry_run):
+            sys.exit(1)
+        return
+
     start = date.fromisoformat(args.start)
     end = date.fromisoformat(args.end) if args.end else date.today() - timedelta(days=1)
 
@@ -1207,17 +1569,7 @@ def main():
     # (the common case today, before the backfill sweep is in play) must not
     # add S3 put/delete calls or new failure paths to the daily job. A
     # failure to write/delete the pause object is logged, not fatal.
-    pause_written = False
-    if args.coordinate_sweep and not args.dry_run:
-        try:
-            pause_body = json.dumps({
-                "set_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "ttl_seconds": PAUSE_TTL_SECONDS,
-            }).encode("utf-8")
-            s3.put_object(Bucket=BUCKET, Key=SWEEP_PAUSE_KEY, Body=pause_body, ContentType="application/json")
-            pause_written = True
-        except Exception as e:
-            log.warning("Could not write sweep pause object: %s (continuing anyway)", e)
+    pause_written = args.coordinate_sweep and not args.dry_run and _write_pause(s3)
 
     try:
         all_stats = []
@@ -1246,10 +1598,7 @@ def main():
                  summary["total_fetched"], len(all_stats), summary["total_skipped"], summary["errored"])
     finally:
         if pause_written:
-            try:
-                s3.delete_object(Bucket=BUCKET, Key=SWEEP_PAUSE_KEY)
-            except Exception as e:
-                log.warning("Could not delete sweep pause object: %s", e)
+            _clear_pause(s3)
 
 
 if __name__ == "__main__":
