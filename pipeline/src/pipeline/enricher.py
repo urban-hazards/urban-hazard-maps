@@ -90,6 +90,16 @@ def enrich_records(
             skipped += 1
             continue
 
+        # A later version of the ticket beats the cache. An empty one does not.
+        scraped = s3_descriptions.get(case_id, {})
+        newer = scraped.get("description") if scraped.get("from_update") else None
+        if newer and newer != description_cache.get(case_id):
+            description_cache[case_id] = newer
+            record["open311_description"] = newer
+            from_s3 += 1
+            enriched += 1
+            continue
+
         # Check in-memory cache first
         if case_id in description_cache:
             record["open311_description"] = description_cache[case_id]

@@ -3,7 +3,7 @@
 import logging
 import re
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from pipeline import storage
@@ -15,16 +15,62 @@ logger = logging.getLogger(__name__)
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\.json$")
 
 
+def _updated_at(record: dict[str, Any]) -> datetime:
+    """updated_datetime as an aware datetime; missing or unparsable sorts oldest."""
+    try:
+        parsed = datetime.fromisoformat(str(record.get("updated_datetime")))
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _load_updates(start_date: date, end_date: date) -> dict[str, dict[str, Any]]:
+    """Latest version of each ticket in open311/_updates/, keyed by ticket id.
+
+    Only tickets requested within the range (plus a day for time zones) are kept,
+    to bound memory. Unreadable or malformed files and entries are skipped, which
+    leaves the original version in use.
+    """
+    prefix = f"{OPEN311_SCRAPER_PREFIX}/_updates/"
+    first = (start_date - timedelta(days=1)).isoformat()
+    last = (end_date + timedelta(days=1)).isoformat()
+    latest: dict[str, dict[str, Any]] = {}
+
+    for key in sorted(storage.list_keys(prefix)):
+        if not key.startswith(prefix) or not _DATE_RE.search(key):
+            continue
+        records = storage.read_json(key)
+        if not isinstance(records, list):
+            logger.warning("Skipping unreadable Open311 update file %s", key)
+            continue
+        for record in records:
+            if not isinstance(record, dict) or not record.get("service_request_id"):
+                continue
+            requested = str(record.get("requested_datetime") or "")[:10]
+            if requested and not first <= requested <= last:
+                continue
+            ticket_id = str(record["service_request_id"])
+            if ticket_id not in latest or _updated_at(record) >= _updated_at(latest[ticket_id]):
+                latest[ticket_id] = record
+
+    return latest
+
+
 def _iter_day_records(
     slugs: list[str],
     start_date: date,
     end_date: date,
-) -> Iterator[tuple[str, dict[str, Any]]]:
-    """Yield (slug, record) pairs from S3 day-files in the date range.
+) -> Iterator[tuple[str, dict[str, Any], bool]]:
+    """Yield (slug, record, from_update) from S3 day-files in the date range.
+
+    A record is replaced by its version in open311/_updates/ when that one is at
+    least as new. Updates never add tickets that the day-files do not have.
 
     Shared iteration logic for both description-only and full-record loaders.
     Skips records without a service_request_id.
     """
+    updates = _load_updates(start_date, end_date)
+
     for slug in slugs:
         prefix = f"{OPEN311_SCRAPER_PREFIX}/{slug}/"
         keys = storage.list_keys(prefix)
@@ -48,7 +94,11 @@ def _iter_day_records(
             for record in records:
                 if not record.get("service_request_id"):
                     continue
-                yield slug, record
+                newer = updates.get(str(record["service_request_id"]))
+                if newer is not None and _updated_at(newer) >= _updated_at(record):
+                    yield slug, newer, True
+                else:
+                    yield slug, record, False
 
 
 def load_descriptions_from_s3(
@@ -58,16 +108,20 @@ def load_descriptions_from_s3(
 ) -> dict[str, dict[str, str | None]]:
     """Load scraped Open311 records from S3.
 
-    Returns {service_request_id: {description, media_url, status_notes}}.
+    Returns {service_request_id: {description, media_url, status_notes}}, plus
+    from_update="1" where the values come from open311/_updates/.
     """
     result: dict[str, dict[str, str | None]] = {}
 
-    for _slug, record in _iter_day_records(slugs, start_date, end_date):
-        result[str(record["service_request_id"])] = {
+    for _slug, record, from_update in _iter_day_records(slugs, start_date, end_date):
+        entry = {
             "description": record.get("description"),
             "media_url": record.get("media_url"),
             "status_notes": record.get("status_notes"),
         }
+        if from_update:
+            entry["from_update"] = "1"
+        result[str(record["service_request_id"])] = entry
 
     logger.info("Loaded %d Open311 descriptions from S3 across %d slugs", len(result), len(slugs))
     return result
@@ -86,7 +140,7 @@ def load_records_from_s3(
     """
     result: list[dict[str, Any]] = []
 
-    for slug, record in _iter_day_records(slugs, start_date, end_date):
+    for slug, record, _from_update in _iter_day_records(slugs, start_date, end_date):
         result.append({**record, "_open311_slug": slug})
 
     logger.info("Loaded %d raw Open311 records from S3 across %d slugs", len(result), len(slugs))
