@@ -1177,7 +1177,7 @@ def _parse_time(text: str) -> datetime:
     parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         raise ValueError(f"time without an offset: {text}")
-    return parsed
+    return parsed.astimezone(timezone.utc)
 
 
 def _is_condition_failed(e: Exception) -> bool:
@@ -1332,13 +1332,17 @@ def _publish(s3, key: str, records: list[dict]) -> None:
 def _put_state(s3, key: str, value: dict) -> None:
     s3.put_object(Bucket=BUCKET, Key=key, Body=json.dumps(value).encode("utf-8"),
                   ContentType="application/json")
+    if _read_json_or_none(s3, key) != value:
+        raise RuntimeError(f"{key} did not read back as written")
 
 
-def run_updates(s3, delay: float, dry_run: bool = False, now: datetime | None = None) -> bool:
+def run_updates(s3, delay: float, dry_run: bool = False, now: datetime | None = None,
+                yield_to_pause: bool = True) -> bool:
     """Save every ticket updated since the last good run. True on success.
 
     All or nothing: the new file is written only after the whole window has been
-    read, and the marker moves only after that file has been read back.
+    read, and the marker moves only after that file has been read back. Waits while the daily job's pause key is set, unless this run set it
+    itself (yield_to_pause=False).
     """
     now = (now or datetime.now(timezone.utc)).replace(microsecond=0)
     try:
@@ -1352,7 +1356,7 @@ def run_updates(s3, delay: float, dry_run: bool = False, now: datetime | None = 
             else:
                 after = _parse_time(marker["updated_before"]) - UPDATES_OVERLAP
             log.info("[updates] %s to %s", after.strftime(STAMP), now.strftime(STAMP))
-            reader = UpdatesReader(delay, lock)
+            reader = UpdatesReader(delay, lock, before_request=(lambda: wait_if_paused(s3)) if yield_to_pause else None)
             records = newest_by_id(reader.read(after, now))
             lock.renew()
             if records:
@@ -1371,9 +1375,14 @@ def _backfill_window(s3, days: int, now: datetime) -> tuple[datetime, datetime, 
     """(start, cursor, end): the unfinished run's window, else a new one."""
     try:
         state = _read_json_or_none(s3, UPDATES_CHECKPOINT_KEY)
-        if state and state["days"] == days and not state["done"]:
-            return tuple(_parse_time(state[k]) for k in ("start", "through", "end"))
-    except (ValueError, KeyError, TypeError) as e:
+        if state and state["days"] == days:
+            start, through, end = (_parse_time(state[k]) for k in ("start", "through", "end"))
+            done = state["done"]
+            if not (start <= through <= end and done is (through == end)):
+                raise ValueError(f"inconsistent: {state}")
+            if not done:
+                return start, through, end
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
         log.warning("[backfill] unreadable checkpoint (%s); starting over", e)
     return now - timedelta(days=days), now - timedelta(days=days), now
 
@@ -1504,7 +1513,7 @@ def main():
     if args.updates:
         paused = args.coordinate_sweep and not args.dry_run and _write_pause(s3)
         try:
-            ok = run_updates(s3, args.delay, args.dry_run)
+            ok = run_updates(s3, args.delay, args.dry_run, yield_to_pause=not paused)
         finally:
             if paused:
                 _clear_pause(s3)

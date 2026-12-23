@@ -496,3 +496,80 @@ def test_cli_dry_run_requests_and_writes_nothing(monkeypatch):
         _main(monkeypatch, s3, "--updates-backfill", "--dry-run")
     req.assert_not_called()
     assert s3.objects == {}
+
+
+# --- state checks ---
+
+
+def _checkpoint(start, through, end, done):
+    stamps = {k: v.strftime(STAMP) for k, v in (("start", start), ("through", through), ("end", end))}
+    return {"days": 3, "done": done, **stamps}
+
+
+@pytest.mark.parametrize("start_ago,through_ago,end_ago,done", [
+    (72, 0, 0, False),   # at the end but not done
+    (72, 24, 0, True),   # done short of the end
+    (72, 96, 0, False),  # before the start
+    (72, -24, 0, False),  # past the end
+    (0, 0, 72, False),   # start after end
+    (72, 24, 0, "no"),   # done is not a yes/no
+])
+def test_backfill_restarts_on_an_inconsistent_checkpoint(start_ago, through_ago, end_ago, done):
+    s3, city = FakeS3(), FakeCity([_ticket(1, (NOW - timedelta(hours=60)).strftime(STAMP))])
+    start, through, end = (NOW - timedelta(hours=h) for h in (start_ago, through_ago, end_ago))
+    _put_json(s3, fetch.UPDATES_CHECKPOINT_KEY, _checkpoint(start, through, end, done))
+    assert _backfill(s3, city)
+    assert city.calls[0]["updated_after"] == (NOW - timedelta(days=3)).strftime(STAMP)
+    assert set(_saved(s3)) == {"1"}
+
+
+class _AltersState(FakeS3):
+    """Stores something else than what was written under one key."""
+
+    def __init__(self, key):
+        super().__init__()
+        self.altered = key
+
+    def _put_object(self, Bucket, Key, Body, **kwargs):
+        if Key == self.altered:
+            Body = b'{"updated_before": "2000-01-01T00:00:00Z"}'
+        return super()._put_object(Bucket, Key, Body, **kwargs)
+
+
+def test_a_marker_that_does_not_read_back_fails_the_run():
+    s3 = _AltersState(fetch.UPDATES_MARKER_KEY)
+    assert not _run(s3, FakeCity())
+
+
+def test_a_checkpoint_that_does_not_read_back_stops_the_backfill():
+    s3, city = _AltersState(fetch.UPDATES_CHECKPOINT_KEY), FakeCity()
+    assert not _backfill(s3, city)
+    assert _marker_value(s3) is None
+    assert all(_when(c["updated_before"]) <= NOW - timedelta(days=2) for c in city.calls)
+
+
+def test_updates_checks_the_pause_key_before_every_request():
+    s3, city = FakeS3(), FakeCity()
+    with patch("fetch.wait_if_paused") as waited:
+        assert _run(s3, city)
+    assert city.calls
+    assert waited.call_count == len(city.calls)
+
+
+def test_parse_time_returns_utc():
+    parsed = fetch._parse_time("2026-12-22T07:00:00-05:00")
+    assert parsed.utcoffset() == timedelta(0)
+    assert parsed.strftime(STAMP) == "2026-12-22T12:00:00Z"
+
+
+def test_cli_updates_does_not_wait_on_its_own_pause(monkeypatch):
+    def no_waiting(seconds):
+        raise AssertionError(f"slept {seconds}s")
+
+    monkeypatch.setattr("time.sleep", no_waiting)
+    s3 = FakeS3()
+    with patch("fetch._do_request", return_value=([], None)) as req:
+        # A single request has no rate delay, so any sleep here is the pause wait.
+        monkeypatch.setattr(fetch, "UPDATES_FIRST_LOOKBACK", timedelta(minutes=30))
+        _main(monkeypatch, s3, "--updates", "--coordinate-sweep")
+    assert req.call_count == 1
