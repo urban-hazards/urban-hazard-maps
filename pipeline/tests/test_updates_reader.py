@@ -253,3 +253,35 @@ def test_a_load_with_a_failed_read_is_not_cached(s3_bucket: Any, monkeypatch: py
     monkeypatch.setattr(storage, "read_json", flaky)
     assert _load()[0]["status"] == "open"
     assert _load()[0]["status"] == "closed"
+
+
+BAD_DATES = ["2026-11-22X10:00:00Z", "2026-W47-7T10:00:00Z", "2026-11-22", "2026-02-30T10:00:00Z"]
+
+
+@pytest.mark.parametrize("field", ["requested_datetime", "updated_datetime"])
+@pytest.mark.parametrize("value", BAD_DATES)
+def test_a_date_in_another_shape_keeps_the_original_all_the_way_through(s3_bucket: Any, field: str, value: str) -> None:
+    _originals(s3_bucket)
+    # Later than the original, so that only the shape check can turn it down.
+    value = value.replace("-11-22", "-12-01").replace("W47-7", "W49-2")
+    _put(s3_bucket, "open311/_updates/2026-12-02.json", [{**CLOSED, field: value}])
+    assert _load()[0]["status"] == "open"
+    assert _through_the_pipeline()[0] is not None
+
+
+@pytest.mark.parametrize("value", BAD_DATES)
+def test_an_earlier_good_version_is_used_when_the_newest_has_a_bad_date(s3_bucket: Any, value: str) -> None:
+    _originals(s3_bucket)
+    _put(s3_bucket, "open311/_updates/2026-12-02.json", [CLOSED])
+    later = {**CLOSED, "updated_datetime": "2026-12-09T00:00:00Z", "description": "third"}
+    _put(s3_bucket, "open311/_updates/2026-12-09.json", [{**later, "requested_datetime": value}])
+    assert _load()[0]["description"] == "second"
+    assert _through_the_pipeline()[0] is not None
+
+
+@pytest.mark.parametrize("value", ["2026-11-22T10:00:00.123Z", "2026-11-22T05:00:00-05:00"])
+def test_the_citys_shape_with_a_fraction_or_offset_is_accepted(s3_bucket: Any, value: str) -> None:
+    _originals(s3_bucket)
+    _put(s3_bucket, "open311/_updates/2026-12-02.json", [{**CLOSED, "requested_datetime": value}])
+    assert _load()[0]["status"] == "closed"
+    assert _through_the_pipeline()[0] is not None

@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 # Pattern to extract date from S3 key like "open311/street-cleaning/2024-01-15.json"
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\.json$")
 
+_TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})")
+
 # Versions from open311/_updates/, keyed by the file list they came from.
 _UPDATES_CACHE: dict[tuple[str, ...], dict[str, list[dict[str, Any]]]] = {}
 
@@ -33,7 +35,8 @@ def _has_text(value: Any) -> bool:
 
 
 def _is_time(value: Any) -> bool:
-    if not isinstance(value, str):
+    """A real date and time in the city's shape; the cleaner cannot parse every ISO form."""
+    if not isinstance(value, str) or not _TIME_RE.fullmatch(value):
         return False
     try:
         datetime.fromisoformat(value)
